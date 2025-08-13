@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tetris M1 Demo</title>
+    <style>
+      html, body { height: 100%; }
+      body { font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: flex-start; gap: 24px; padding: 16px; background: #0b0b12; color: #e8e8ee; overflow: hidden; }
+      #board { border: 1px solid #888; image-rendering: pixelated; background: #000; }
+      .panel { min-width: 280px; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+      .stats { font-size: 12px; line-height: 1.4; display: grid; grid-template-columns: auto 1fr; column-gap: 8px; row-gap: 4px; align-items: center; }
+      .mini { border: 1px solid #888; image-rendering: pixelated; background: #000; }
+      .mini-wrap { display: flex; gap: 12px; align-items: flex-start; }
+      kbd { border: 1px solid #aaa; border-bottom-width: 2px; padding: 2px 6px; border-radius: 4px; background: #1b1b22; color: #eee; }
+      .hint { color: #9aa; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <canvas id="board" width="200" height="400"></canvas>
+    <div class="panel">
+      <h3>Tetris M1 Demo</h3>
+      <div id="stats" class="stats">
+        <div>WS:</div><div id="ws"></div>
+        <div>Frame:</div><div id="frame">0</div>
+        <div>Lines:</div><div id="lines">0</div>
+        <div>Combo:</div><div id="combo">-</div>
+        <div>B2B:</div><div id="b2b">false</div>
+        <div>Seed:</div><div id="seed">-</div>
+      </div>
+      <div class="mini-wrap">
+        <div>
+          <div>HOLD</div>
+          <canvas id="hold" class="mini" width="80" height="80"></canvas>
+        </div>
+        <div>
+          <div>NEXT (5)</div>
+          <canvas id="next" class="mini" width="80" height="400"></canvas>
+        </div>
+      </div>
+      <div style="margin:8px 0;">
+        <input id="seedInput" placeholder="seed（空でランダム）" style="width: 180px;" />
+        <button id="resetBtn">リセット</button>
+      </div>
+      <h4>操作</h4>
+      <ul>
+        <li><kbd>←</kbd>/<kbd>→</kbd>: 移動</li>
+        <li><kbd>↓</kbd>: ソフトドロップ</li>
+        <li><kbd>↑</kbd>（<span class="hint">Spaceも可</span>): ハードドロップ</li>
+        <li><kbd>X</kbd>: 右回転</li>
+        <li><kbd>Z</kbd>: 左回転</li>
+        <li><kbd>C</kbd>: ホールド</li>
+        <li><kbd>R</kbd>: リセット</li>
+      </ul>
+    </div>
+    <script>
+      const canvas = document.getElementById('board');
+      const ctx = canvas.getContext('2d');
+      const holdCanvas = document.getElementById('hold');
+      const holdCtx = holdCanvas.getContext('2d');
+      const nextCanvas = document.getElementById('next');
+      const nextCtx = nextCanvas.getContext('2d');
+      const W = 10, H = 20; // 10x20
+      let CELL = 20; // 動的に調整
+      let MINI = 15; // HOLD/NEXT用ブロックサイズ
+      const wsUrl = `ws://${location.host}/ws`;
+      const wsSpan = document.getElementById('ws');
+      if (wsSpan) wsSpan.textContent = wsUrl + ' (connecting...)';
+      let lastSnapshotAt = 0;
+
+      // クライアント側でも最小限の形状を持っておく（描画用）
+      const SHAPES = {
+        1: [
+          [ [0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0] ],
+          [ [0,0,1,0],[0,0,1,0],[0,0,1,0],[0,0,1,0] ],
+          [ [0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0] ],
+          [ [0,0,1,0],[0,0,1,0],[0,0,1,0],[0,0,1,0] ],
+        ],
+        2: [
+          [ [0,2,2,0],[0,2,2,0],[0,0,0,0],[0,0,0,0] ],
+          [ [0,2,2,0],[0,2,2,0],[0,0,0,0],[0,0,0,0] ],
+          [ [0,2,2,0],[0,2,2,0],[0,0,0,0],[0,0,0,0] ],
+          [ [0,2,2,0],[0,2,2,0],[0,0,0,0],[0,0,0,0] ],
+        ],
+        3: rot([[0,3,0],[3,3,3],[0,0,0]],3),
+        4: rot([[0,4,4],[4,4,0],[0,0,0]],4),
+        5: rot([[5,5,0],[0,5,5],[0,0,0]],5),
+        6: rot([[6,0,0],[6,6,6],[0,0,0]],6),
+        7: rot([[0,0,7],[7,7,7],[0,0,0]],7),
+      };
+      function rot(base, id){
+        const r=(m)=>{const o=[[0,0,0],[0,0,0],[0,0,0]];for(let y=0;y<3;y++)for(let x=0;x<3;x++)o[x][2-y]=m[y][x];return o;};
+        const pad4=(m)=>{const o=[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]];for(let y=0;y<3;y++)for(let x=0;x<3;x++)o[y][x]=m[y][x]?id:0;return o;};
+        const r0=base, r1=r(r0), r2=r(r1), r3=r(r2);return [pad4(r0),pad4(r1),pad4(r2),pad4(r3)];
+      }
+      const COLORS = {0:'#101017',1:'#00f6ff',2:'#ffe600',3:'#b86bff',4:'#19ff6d',5:'#ff3060',6:'#3d7bff',7:'#ff9a1f'};
+
+      let ws;
+      function connect(){
+        ws = new WebSocket(wsUrl);
+        ws.onopen = ()=> { console.log('ws open'); wsSpan.textContent = wsUrl + ' (connected)'; };
+        ws.onmessage = (ev)=>{
+          const msg = JSON.parse(ev.data);
+          if(msg.type==='snapshot'){ lastSnapshotAt = Date.now(); render(msg.data); }
+        };
+        ws.onerror = (e)=> { console.error('ws error', e); if (wsSpan) wsSpan.textContent = wsUrl + ' (error)'; };
+        ws.onclose = ()=> { if (wsSpan) wsSpan.textContent = wsUrl + ' (disconnected)'; setTimeout(connect, 1000); };
+      }
+      connect();
+      // スナップショット未受信時の可視メッセージ
+      setInterval(()=>{
+        if (!lastSnapshotAt || Date.now() - lastSnapshotAt > 2000) {
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0,0,canvas.width,canvas.height);
+          ctx.fillStyle = '#f66';
+          ctx.font = 'bold 14px system-ui';
+          ctx.textAlign = 'center';
+          ctx.fillText('No game snapshot yet', canvas.width/2, 24);
+          if (wsSpan && !wsSpan.textContent) wsSpan.textContent = wsUrl + ' (waiting)';
+        }
+      }, 1000);
+
+      function render(s){
+        ensureLayout();
+        document.getElementById('frame').textContent = s.frame;
+        document.getElementById('lines').textContent = s.linesClearedTotal;
+        document.getElementById('combo').textContent = s.combo;
+        document.getElementById('b2b').textContent = s.b2b;
+        document.getElementById('seed').textContent = s.seed;
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0,0,canvas.width,canvas.height);
+        // 盤面
+        for(let y=0;y<s.height;y++){
+          for(let x=0;x<s.width;x++){
+            const v = s.board[y][x];
+            if(v){
+              ctx.fillStyle = COLORS[v];
+              ctx.fillRect(x*CELL, y*CELL, CELL-1, CELL-1);
+            }
+          }
+        }
+        // アクティブ
+        if(s.active){
+          const shape = SHAPES[s.active.id][s.active.r];
+          for(let dy=0;dy<4;dy++){
+            for(let dx=0;dx<4;dx++){
+              const v = shape[dy][dx];
+              if(!v) continue;
+              const x = s.active.x + dx;
+              const y = s.active.y + dy;
+              if(y<0) continue;
+              ctx.fillStyle = COLORS[v];
+              ctx.fillRect(x*CELL, y*CELL, CELL-1, CELL-1);
+            }
+          }
+        }
+        // GAME OVER overlay
+        if(s.over){
+          ctx.globalAlpha = 0.6; ctx.fillStyle = '#000'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.globalAlpha = 1;
+          ctx.fillStyle = '#f44'; ctx.font = 'bold 28px system-ui'; ctx.textAlign='center';
+          ctx.fillText('GAME OVER', canvas.width/2, canvas.height/2);
+        }
+
+        // HOLD描画
+        holdCtx.fillStyle = '#000'; holdCtx.fillRect(0,0,holdCanvas.width,holdCanvas.height);
+        if(s.hold){
+          drawMini(holdCtx, SHAPES[s.hold][0], 10, 10, MINI);
+        }
+        // NEXT描画（先頭から5つ）
+        nextCtx.fillStyle = '#000'; nextCtx.fillRect(0,0,nextCanvas.width,nextCanvas.height);
+        const gap = Math.floor(MINI * 4 + 10);
+        for(let i=0;i<5 && i<s.queue.length;i++){
+          const id = s.queue[i];
+          drawMini(nextCtx, SHAPES[id][0], 10, 10 + i*gap, MINI);
+        }
+      }
+
+      function drawMini(c, shape4, ox, oy, size){
+        for(let y=0;y<4;y++){
+          for(let x=0;x<4;x++){
+            const v = shape4[y][x]; if(!v) continue;
+            c.fillStyle = COLORS[v];
+            c.fillRect(ox + x*size, oy + y*size, size-1, size-1);
+          }
+        }
+      }
+
+      const keyMap = {
+        ArrowLeft: 'Left',
+        ArrowRight: 'Right',
+        ArrowDown: 'SoftDrop',
+        ArrowUp: 'HardDrop', // 要望: ↑でハードドロップ
+        Space: 'HardDrop',   // 併用可
+        KeyX: 'RotateCW',    // 要望: Xで右回転
+        KeyZ: 'RotateCCW',
+        KeyC: 'Hold',
+      };
+      window.addEventListener('keydown', (e)=>{
+        const k = keyMap[e.code]; if(!k||!ws||ws.readyState!==1) return; ws.send(JSON.stringify({type:'input', key:k, isDown:true})); e.preventDefault();
+      });
+      // Rキーでリセット
+      window.addEventListener('keydown', (e)=>{
+        if(e.code==='KeyR' && ws && ws.readyState===1){
+          ws.send(JSON.stringify({type:'reset'})); e.preventDefault();
+        }
+      });
+      // ボタンでリセット
+      document.getElementById('resetBtn').addEventListener('click', ()=>{
+        const seed = document.getElementById('seedInput').value.trim();
+        if(ws && ws.readyState===1){ ws.send(JSON.stringify({type:'reset', seed})); }
+      });
+
+      // レイアウトの中央寄せ・動的スケール
+      function ensureLayout(){
+        const panel = document.querySelector('.panel');
+        const statsEl = document.getElementById('stats');
+        const statsH = statsEl ? Math.ceil(statsEl.getBoundingClientRect().height) : 80;
+        const maxH = Math.max(360, window.innerHeight - 60);
+        const byH = Math.floor(maxH / H);
+        const byW = Math.floor((window.innerWidth - 360) / W); // 右パネル幅を見積もって控えめに確保
+        const cell = Math.max(12, Math.min(36, Math.min(byH, byW)));
+        CELL = cell;
+        canvas.width = W*CELL; canvas.height = H*CELL;
+        if (panel) panel.style.height = canvas.height + 'px';
+        // HOLD/NEXTが「統計+HOLD+NEXT」でパネル高さ内に収まるようにMINIを計算
+        const P = 10; // マージン（描画ロジックと整合）
+        const available = canvas.height - statsH - 2*P;
+        // 必要高さ: hold(2P + 4M) + next(20 + 5*(4M+10)) = 24M + 90
+        const m = Math.floor((available - 90) / 24);
+        MINI = Math.max(8, Math.min(24, m));
+        const sideW = MINI*4 + 2*P;
+        holdCanvas.width = sideW; holdCanvas.height = 2*P + 4*MINI;
+        nextCanvas.width = sideW; nextCanvas.height = 20 + 5*(4*MINI + 10);
+      }
+      window.addEventListener('resize', ensureLayout);
+      ensureLayout();
+    </script>
+  </body>
+  </html>
